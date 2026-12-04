@@ -9,7 +9,7 @@ jobs:
     name: Verify manifests
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     steps:
       - uses: actions/checkout@v5
       - name: Setup Go
@@ -23,7 +23,7 @@ jobs:
     name: Verify fmt
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     steps:
       - name: Check out code
         uses: actions/checkout@v5
@@ -38,7 +38,7 @@ jobs:
     name: Verify tidy
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     steps:
       - name: Check out code
         uses: actions/checkout@v5
@@ -56,7 +56,7 @@ jobs:
     name: Verify generate
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     steps:
       - name: Check out code
         uses: actions/checkout@v5
@@ -71,7 +71,7 @@ jobs:
     name: Verify helm chart
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     steps:
       - name: Check out code
         uses: actions/checkout@v5

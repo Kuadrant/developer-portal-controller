@@ -9,7 +9,7 @@ jobs:
     name: Lint
     runs-on: ubuntu-latest
     env:
-      GOTOOLCHAIN: go1.27.3+auto
+      GOTOOLCHAIN: go1.27.4+auto
     steps:
       - name: Clone the code
         uses: actions/checkout@v4
