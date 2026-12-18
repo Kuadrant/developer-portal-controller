@@ -13,7 +13,6 @@ rules:
   - delete
   - get
   - list
-  - patch
   - watch
 - apiGroups:
   - devportal.kuadrant.io

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -26,11 +27,14 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -236,41 +240,9 @@ var _ = Describe("APIKeySecret Controller with the manager cache", func() {
 		Expect(string(secret.Data[apiKeySecretKey])).To(Equal("test-api-key-value"))
 	}, nodeTimeOut)
 
-	It("labels an enforcement Secret created by an earlier version instead of failing", func(ctx SpecContext) {
-		By("Creating an enforcement Secret without the enforcement label")
-		legacy := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      enforcementSecretName(apiKey),
-				Namespace: kuadrantNamespace,
-				Labels: map[string]string{
-					enforcementSecretLabelAPIKey:             apiKeyName,
-					enforcementSecretLabelAPIKeyNamespace:    consumerNamespace,
-					enforcementSecretLabelAuthorinoManagedBy: apiKeySecretLabelAuthorinoValue,
-				},
-			},
-			Data: map[string][]byte{apiKeySecretKey: []byte("test-api-key-value")},
-		}
-		Expect(k8sClient.Create(ctx, legacy)).To(Succeed())
-
-		_, err := reconciler.Reconcile(ctx, reconcile.Request{})
-		Expect(err).NotTo(HaveOccurred())
-
-		secret := &corev1.Secret{}
-		Expect(k8sClient.Get(ctx, enforcementSecretKey(), secret)).To(Succeed())
-		Expect(secret.UID).To(Equal(legacy.UID))
-		Expect(secret.Labels).To(HaveKeyWithValue(enforcementSecretLabel, "true"))
-		Expect(secret.Labels).To(HaveKeyWithValue(enforcementSecretLabelAPIKey, apiKeyName))
-
-		By("Reconciling again once the cache has picked up the labelled Secret")
-		Eventually(func(g Gomega) {
-			_, err := reconciler.Reconcile(ctx, reconcile.Request{})
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(reconciler.Get(ctx, enforcementSecretKey(), &corev1.Secret{})).To(Succeed())
-		}).WithContext(ctx).WithTimeout(10 * time.Second).Should(Succeed())
-	}, nodeTimeOut)
-
-	It("does not adopt a Secret with the same name created for something else", func(ctx SpecContext) {
-		other := &corev1.Secret{
+	It("leaves an unlabelled Secret on an enforcement name alone and still revokes other APIKeys", func(ctx SpecContext) {
+		By("Creating a Secret that is not managed by the controller on the APIKey's enforcement name")
+		foreign := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      enforcementSecretName(apiKey),
 				Namespace: kuadrantNamespace,
@@ -278,17 +250,70 @@ var _ = Describe("APIKeySecret Controller with the manager cache", func() {
 			},
 			Data: map[string][]byte{apiKeySecretKey: []byte("other-value")},
 		}
-		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+		By("Creating the enforcement Secret of an APIKey that no longer exists")
+		orphan := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "devportal-gone-apikey-00000000",
+				Namespace: kuadrantNamespace,
+				Labels:    map[string]string{enforcementSecretLabel: "true"},
+			},
+			Data: map[string][]byte{apiKeySecretKey: []byte("revoked-value")},
+		}
+		Expect(k8sClient.Create(ctx, orphan)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(reconciler.Get(ctx, client.ObjectKeyFromObject(orphan), &corev1.Secret{})).To(Succeed())
+		}).WithContext(ctx).WithTimeout(10 * time.Second).Should(Succeed())
 
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{})
-		Expect(err).To(MatchError(ContainSubstring("was not created for APIKey")))
+		Expect(err).To(MatchError(ContainSubstring("is not managed by this controller")))
 
+		By("Checking that the orphaned enforcement Secret was deleted anyway")
+		err = k8sClient.Get(ctx, client.ObjectKeyFromObject(orphan), &corev1.Secret{})
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "orphaned enforcement Secret should be deleted, got %v", err)
+
+		By("Checking that the unmanaged Secret was not touched")
 		secret := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, enforcementSecretKey(), secret)).To(Succeed())
 		Expect(secret.Labels).NotTo(HaveKey(enforcementSecretLabel))
 		Expect(string(secret.Data[apiKeySecretKey])).To(Equal("other-value"))
 	}, nodeTimeOut)
+
+	It("does not read the consumer Secret again once the enforcement Secret exists", func(ctx SpecContext) {
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			g.Expect(reconciler.Get(ctx, enforcementSecretKey(), &corev1.Secret{})).To(Succeed())
+		}).WithContext(ctx).WithTimeout(10 * time.Second).Should(Succeed())
+
+		reconciler.APIReader = &failingReader{Reader: k8sClient, err: errors.New("consumer Secret must not be read")}
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Get(ctx, enforcementSecretKey(), &corev1.Secret{})).To(Succeed())
+	}, nodeTimeOut)
+
+	It("refuses to run without an uncached reader", func(ctx SpecContext) {
+		reconciler.APIReader = nil
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{})
+		Expect(err).To(MatchError(errNilAPIReader))
+	}, nodeTimeOut)
 })
+
+// failingReader fails every Secret read, or only reads of the Secret named
+// name when it is set, and passes everything else through.
+type failingReader struct {
+	client.Reader
+	name string
+	err  error
+}
+
+func (f *failingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && (f.name == "" || f.name == key.Name) {
+		return f.err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
 
 var _ = Describe("APIKeyStatus Controller with the manager cache", func() {
 	const (
@@ -386,4 +411,159 @@ var _ = Describe("APIKeyStatus Controller with the manager cache", func() {
 
 		Eventually(failedReason).WithContext(ctx).WithTimeout(20 * time.Second).ShouldNot(Equal("SecretNotFound"))
 	}, nodeTimeOut)
+
+	It("keeps updating other APIKeys when reading one APIKey's Secret fails", func(ctx SpecContext) {
+		By("Creating an APIKey whose Secret read fails, and one whose APIProduct is missing")
+		Expect(k8sClient.Create(ctx, &devportalv1alpha1.APIProduct{
+			ObjectMeta: metav1.ObjectMeta{Name: apiProductName, Namespace: consumerNamespace},
+			Spec: devportalv1alpha1.APIProductSpec{
+				DisplayName:   "Test API",
+				ApprovalMode:  "manual",
+				PublishStatus: "Published",
+				TargetRef: gatewayapiv1alpha2.LocalPolicyTargetReference{
+					Group: gwapiv1.GroupName,
+					Kind:  "HTTPRoute",
+					Name:  "test-route",
+				},
+			},
+		})).To(Succeed())
+		newAPIKey := func(name, product, secret string) *devportalv1alpha1.APIKey {
+			return &devportalv1alpha1.APIKey{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: consumerNamespace},
+				Spec: devportalv1alpha1.APIKeySpec{
+					APIProductRef: devportalv1alpha1.APIProductReference{Name: product, Namespace: consumerNamespace},
+					SecretRef:     corev1.LocalObjectReference{Name: secret},
+					PlanTier:      "premium",
+					UseCase:       "Testing error isolation",
+					RequestedBy:   devportalv1alpha1.RequestedBy{UserID: "test-user", Email: "test@example.com"},
+				},
+			}
+		}
+		failing := newAPIKey("a-failing", apiProductName, "unreadable-secret")
+		other := newAPIKey("b-other", "missing-product", "any-secret")
+		Expect(k8sClient.Create(ctx, failing)).To(Succeed())
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+
+		reconciler := &APIKeyStatusReconciler{
+			Client:    k8sClient,
+			Scheme:    k8sClient.Scheme(),
+			APIReader: &failingReader{Reader: k8sClient, name: "unreadable-secret", err: errors.New("injected read failure")},
+		}
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{})
+		Expect(err).To(MatchError(ContainSubstring("injected read failure")))
+
+		current := &devportalv1alpha1.APIKey{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), current)).To(Succeed())
+		cond := meta.FindStatusCondition(current.Status.Conditions, devportalv1alpha1.APIKeyConditionFailed)
+		Expect(cond).NotTo(BeNil())
+		Expect(cond.Reason).To(Equal("APIProductNotFound"))
+	}, nodeTimeOut)
+
+	It("refuses to run or be set up without an uncached reader", func(ctx SpecContext) {
+		reconciler := &APIKeyStatusReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{})
+		Expect(err).To(MatchError(errNilAPIReader))
+
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:                 k8sClient.Scheme(),
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			Controller:             config.Controller{SkipNameValidation: ptr.To(true)},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(reconciler.SetupWithManager(mgr)).To(MatchError(errNilAPIReader))
+		Expect((&APIKeySecretReconciler{
+			BaseReconciler: reconcilers.BaseReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()},
+		}).SetupWithManager(mgr)).To(MatchError(errNilAPIReader))
+	}, nodeTimeOut)
+})
+
+var _ = Describe("Secret event filtering", func() {
+	referencing := &devportalv1alpha1.APIKey{
+		ObjectMeta: metav1.ObjectMeta{Name: "key", Namespace: "consumer"},
+		Spec:       devportalv1alpha1.APIKeySpec{SecretRef: corev1.LocalObjectReference{Name: "referenced"}},
+	}
+
+	newReconciler := func() *APIKeyStatusReconciler {
+		cl := fake.NewClientBuilder().
+			WithScheme(k8sClient.Scheme()).
+			WithIndex(&devportalv1alpha1.APIKey{}, apiKeySecretRefIndex, apiKeySecretRefIndexer).
+			WithObjects(referencing.DeepCopy()).
+			Build()
+		return &APIKeyStatusReconciler{Client: cl, Scheme: k8sClient.Scheme(), APIReader: cl}
+	}
+
+	secretEvent := func(namespace, name string) *metav1.PartialObjectMetadata {
+		obj := secretMetadata()
+		obj.Namespace = namespace
+		obj.Name = name
+		return obj
+	}
+
+	It("enqueues a status pass for a Secret an APIKey references", func(ctx SpecContext) {
+		Expect(newReconciler().enqueueForSecret(ctx, secretEvent("consumer", "referenced"))).To(HaveLen(1))
+	})
+
+	It("ignores Secrets no APIKey references", func(ctx SpecContext) {
+		r := newReconciler()
+		Expect(r.enqueueForSecret(ctx, secretEvent("consumer", "unrelated"))).To(BeEmpty())
+		Expect(r.enqueueForSecret(ctx, secretEvent("other-namespace", "referenced"))).To(BeEmpty())
+	})
+})
+
+// recordingListerWatcher serves pre-built pages and records the list options
+// it was called with.
+type recordingListerWatcher struct {
+	pages []*metav1.PartialObjectMetadataList
+	calls []metav1.ListOptions
+}
+
+func (r *recordingListerWatcher) List(options metav1.ListOptions) (runtime.Object, error) {
+	r.calls = append(r.calls, options)
+	return r.pages[len(r.calls)-1], nil
+}
+
+func (r *recordingListerWatcher) Watch(metav1.ListOptions) (watch.Interface, error) {
+	return watch.NewFake(), nil
+}
+
+var _ = Describe("Paged identity lister", func() {
+	newItem := func(name string) metav1.PartialObjectMetadata {
+		return metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   "ns",
+			UID:         types.UID(name + "-uid"),
+			Labels:      map[string]string{"example.com/label": "value"},
+			Annotations: map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "large"},
+		}}
+	}
+
+	It("requests pages with an empty resource version and strips each page", func() {
+		lw := &recordingListerWatcher{pages: []*metav1.PartialObjectMetadataList{
+			{ListMeta: metav1.ListMeta{ResourceVersion: "42", Continue: "next"}, Items: []metav1.PartialObjectMetadata{newItem("a"), newItem("b")}},
+			{ListMeta: metav1.ListMeta{ResourceVersion: "42"}, Items: []metav1.PartialObjectMetadata{newItem("c")}},
+		}}
+
+		obj, err := newPagedIdentityListerWatcher(lw, 2).List(metav1.ListOptions{ResourceVersion: "0", ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan})
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(lw.calls).To(HaveLen(2))
+		Expect(lw.calls[0].ResourceVersion).To(BeEmpty())
+		Expect(lw.calls[0].ResourceVersionMatch).To(BeEmpty())
+		Expect(lw.calls[0].Limit).To(Equal(int64(2)))
+		Expect(lw.calls[0].Continue).To(BeEmpty())
+		Expect(lw.calls[1].Limit).To(Equal(int64(2)))
+		Expect(lw.calls[1].Continue).To(Equal("next"))
+
+		list, ok := obj.(*metav1.PartialObjectMetadataList)
+		Expect(ok).To(BeTrue())
+		Expect(list.ResourceVersion).To(Equal("42"))
+		Expect(list.Continue).To(BeEmpty())
+		Expect(list.Items).To(HaveLen(3))
+		for _, item := range list.Items {
+			Expect(item.UID).NotTo(BeEmpty())
+			Expect(item.Labels).To(BeEmpty())
+			Expect(item.Annotations).To(BeEmpty())
+		}
+	})
 })

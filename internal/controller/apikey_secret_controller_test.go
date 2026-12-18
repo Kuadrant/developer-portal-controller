@@ -134,6 +134,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -168,6 +169,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running first reconciliation")
@@ -249,6 +251,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("First approving the APIKey to create enforcement secret")
@@ -369,6 +372,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Creating enforcement secret for approved APIKey")
@@ -468,6 +472,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -553,6 +558,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -627,6 +633,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -774,6 +781,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -948,6 +956,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -1051,6 +1060,7 @@ var _ = Describe("APIKeySecret Controller", func() {
 					Client: k8sClient,
 					Scheme: k8sClient.Scheme(),
 				},
+				APIReader: k8sClient,
 			}
 
 			By("Creating enforcement secret for approved APIKey")
