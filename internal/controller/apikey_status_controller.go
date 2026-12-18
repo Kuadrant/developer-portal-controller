@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -31,9 +32,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
@@ -47,6 +50,17 @@ import (
 type APIKeyStatusReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// APIReader reads consumer Secrets directly from the API server, because
+	// the manager cache only holds enforcement Secrets (see CacheOptions). It
+	// is required: reading consumer Secrets through the cached client would
+	// report every one of them as missing and fail every APIKey.
+	APIReader client.Reader
+
+	// SecretMetadataCache observes changes to consumer Secrets. When nil,
+	// SetupWithManager creates one with NewSecretMetadataCache and adds it to
+	// the manager.
+	SecretMetadataCache cache.Cache
 }
 
 // +kubebuilder:rbac:groups=devportal.kuadrant.io,resources=apikeys,verbs=get;list;watch
@@ -66,6 +80,10 @@ func (r *APIKeyStatusReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 
 	logger.V(1).Info("reconciling apikey status")
 	defer logger.V(1).Info("reconciling apikey status: done")
+
+	if r.APIReader == nil {
+		return ctrl.Result{}, errNilAPIReader
+	}
 
 	apiKeyList := &devportalv1alpha1.APIKeyList{}
 	err := r.List(ctx, apiKeyList)
@@ -99,16 +117,24 @@ func (r *APIKeyStatusReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 	var requeueAfter time.Duration
 	now := time.Now()
 
+	// Errors are collected per APIKey so that one APIKey that can't be
+	// evaluated, for example because reading its Secret failed, doesn't stop
+	// the status of the others from being updated.
+	var errs []error
+	conflict := false
+
 	for idx := range activeAPIKeyList {
 		err := r.reconcileStatus(ctx, &activeAPIKeyList[idx], now)
 		if err != nil {
 			if apierrors.IsConflict(err) {
 				// Ignore conflicts, resource might just be outdated.
-				logger.Info("failed to update status: resource might just be outdated")
-				//nolint:staticcheck // Requeue preserves exponential backoff; RequeueAfter would force fixed delay
-				return ctrl.Result{Requeue: true}, nil
+				logger.Info("failed to update status: resource might just be outdated", "apikey", client.ObjectKeyFromObject(&activeAPIKeyList[idx]))
+				conflict = true
+				continue
 			}
-			return ctrl.Result{}, err
+			logger.Error(err, "failed to reconcile apikey status", "apikey", client.ObjectKeyFromObject(&activeAPIKeyList[idx]))
+			errs = append(errs, err)
+			continue
 		}
 
 		// track the earliest future expiry so we wake up exactly when needed
@@ -119,6 +145,15 @@ func (r *APIKeyStatusReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 				requeueAfter = timeUntilExpiry
 			}
 		}
+	}
+
+	if len(errs) > 0 {
+		return ctrl.Result{}, errors.Join(errs...)
+	}
+
+	if conflict {
+		//nolint:staticcheck // Requeue preserves exponential backoff; RequeueAfter would force fixed delay
+		return ctrl.Result{Requeue: true}, nil
 	}
 
 	if requeueAfter > 0 {
@@ -313,7 +348,7 @@ func (r *APIKeyStatusReconciler) calculateFailedCondition(ctx context.Context, a
 		Name:      apiKey.Spec.SecretRef.Name,
 	}
 
-	err = r.Get(ctx, secretKey, secret)
+	err = r.APIReader.Get(ctx, secretKey, secret)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return &metav1.Condition{
@@ -587,13 +622,33 @@ func (r *APIKeyStatusReconciler) calculatePlanLimits(ctx context.Context, apiKey
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *APIKeyStatusReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		return errNilAPIReader
+	}
+
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &devportalv1alpha1.APIKey{}, apiKeySecretRefIndex, apiKeySecretRefIndexer); err != nil {
+		return fmt.Errorf("indexing apikeys by secret: %w", err)
+	}
+
+	if r.SecretMetadataCache == nil {
+		secretCache, err := NewSecretMetadataCache(mgr.GetConfig(), mgr.GetScheme(), mgr.GetRESTMapper())
+		if err != nil {
+			return fmt.Errorf("creating secret metadata cache: %w", err)
+		}
+		if err := mgr.Add(secretCache); err != nil {
+			return fmt.Errorf("adding secret metadata cache to manager: %w", err)
+		}
+		r.SecretMetadataCache = secretCache
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&devportalv1alpha1.APIKey{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&devportalv1alpha1.APIProduct{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&devportalv1alpha1.APIKeyRequest{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&devportalv1alpha1.APIKeyApproval{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&gwapiv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
+		WatchesRawSource(source.Kind(r.SecretMetadataCache, secretMetadata(),
+			handler.TypedEnqueueRequestsFromMapFunc(r.enqueueForSecret))).
 		Named("apikey-status").
 		Complete(r)
 }
@@ -602,4 +657,23 @@ func (r *APIKeyStatusReconciler) enqueueClass(_ context.Context, _ client.Object
 	return []ctrl.Request{{NamespacedName: types.NamespacedName{
 		Name: string("apikey-status"),
 	}}}
+}
+
+// enqueueForSecret triggers a status pass for a Secret event only if an APIKey
+// references that Secret. The metadata cache sees every Secret in the cluster,
+// and most of them have nothing to do with APIKeys.
+func (r *APIKeyStatusReconciler) enqueueForSecret(ctx context.Context, secret *metav1.PartialObjectMetadata) []ctrl.Request {
+	apiKeys := &devportalv1alpha1.APIKeyList{}
+	if err := r.List(ctx, apiKeys,
+		client.InNamespace(secret.GetNamespace()),
+		client.MatchingFields{apiKeySecretRefIndex: secret.GetName()},
+	); err != nil {
+		logf.FromContext(ctx).Error(err, "failed to look up apikeys referencing secret, reconciling all apikeys",
+			"secret", client.ObjectKeyFromObject(secret))
+		return r.enqueueClass(ctx, secret)
+	}
+	if len(apiKeys.Items) == 0 {
+		return nil
+	}
+	return r.enqueueClass(ctx, secret)
 }

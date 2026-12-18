@@ -219,8 +219,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Failed condition when APIProduct does not exist", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an APIKey that references a non-existent APIProduct")
@@ -265,8 +266,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Failed condition when Secret does not exist", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an APIKey that references a non-existent Secret")
@@ -324,8 +326,9 @@ var _ = Describe("APIKey Status Controller", func() {
 		// failure.
 		It("should clear Failed condition when Secret is created after the APIKey", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			secretName := "late-arriving-secret"
@@ -400,8 +403,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Pending condition when no approval exists", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -433,8 +437,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Failed condition when Secret does not have api_key entry", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a Secret without api_key entry")
@@ -496,8 +501,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should transition from Pending to Approved when approval is granted", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running initial reconciliation to set Pending state")
@@ -572,8 +578,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Approved condition when valid approval exists", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a valid APIKeyApproval")
@@ -636,8 +643,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Expired condition when approved key has passed its expiration date", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Setting expiresAt in the past on the APIKey")
@@ -709,8 +717,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Approved condition when key has no expiresAt", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a valid APIKeyApproval without setting expiresAt on APIKey")
@@ -768,8 +777,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Approved condition when key has expiresAt in the future", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Setting expiresAt in the future on the APIKey")
@@ -840,8 +850,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Denied condition when denial exists", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a denial APIKeyApproval")
@@ -904,8 +915,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should ignore invalid APIKeyApprovals", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an invalid APIKeyApproval (without Valid condition)")
@@ -966,8 +978,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should populate APIHostname from HTTPRoute", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -990,8 +1003,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should populate plan limits from APIProduct", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -1017,8 +1031,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should populate AuthScheme from APIProduct", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -1044,8 +1059,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set ObservedGeneration", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running reconciliation")
@@ -1068,8 +1084,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should not update status when already in sync", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Running first reconciliation")
@@ -1101,8 +1118,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should handle multiple APIKeys in different namespaces", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an APIKey in second namespace")
@@ -1159,8 +1177,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should handle HTTPRoute without hostnames", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an HTTPRoute without hostnames")
@@ -1244,8 +1263,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should transition from Failed to Approved state", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an APIKey that initially references a non-existent Secret")
@@ -1380,8 +1400,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should transition to Failed state and clear other conditions", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a valid Secret")
@@ -1519,8 +1540,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should transition to Denied state and clear other conditions", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a valid Secret")
@@ -1688,8 +1710,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should not update condition timestamp when state remains unchanged", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating a valid Secret")
@@ -1827,8 +1850,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Failed condition when APIProduct has no API key authentication scheme", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an APIProduct without API key authentication scheme")
@@ -1940,8 +1964,9 @@ var _ = Describe("APIKey Status Controller", func() {
 
 		It("should set Failed condition when APIProduct has no DiscoveredAuthScheme at all", func() {
 			controllerReconciler := &APIKeyStatusReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:    k8sClient,
+				Scheme:    k8sClient.Scheme(),
+				APIReader: k8sClient,
 			}
 
 			By("Creating an APIProduct without any DiscoveredAuthScheme")

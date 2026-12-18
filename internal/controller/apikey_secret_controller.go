@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -55,6 +56,13 @@ const (
 // APIKeySecretReconciler reconciles enforcement secrets for APIKey approvals/denials
 type APIKeySecretReconciler struct {
 	reconcilers.BaseReconciler
+
+	// APIReader reads Secrets directly from the API server, because the
+	// manager cache only holds enforcement Secrets that carry
+	// enforcementSecretLabel (see CacheOptions). It is required: reading
+	// consumer Secrets through the cached client would report every one of
+	// them as missing.
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=devportal.kuadrant.io,resources=apikeys,verbs=get;list;watch
@@ -68,6 +76,10 @@ func (r *APIKeySecretReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 
 	logger.V(1).Info("reconciling apikey secrets")
 	defer logger.V(1).Info("reconciling apikey secrets: done")
+
+	if r.APIReader == nil {
+		return ctrl.Result{}, errNilAPIReader
+	}
 
 	// Get Kuadrant namespace - if not found, skip processing
 	// The status controller will set Failed condition if Kuadrant CR doesn't exist
@@ -106,29 +118,34 @@ func (r *APIKeySecretReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 		return apiKey.IsApproved()
 	})
 
+	// Enforcement secrets that already exist. They are never updated, so their
+	// consumer secret does not need to be read again.
+	existingEnforcementSecrets := make(map[string]bool, len(enforcementSecrets.Items))
+	for i := range enforcementSecrets.Items {
+		existingEnforcementSecrets[enforcementSecrets.Items[i].Name] = true
+	}
+
 	// Create a map of valid enforcement secret names for cleanup check
 	validEnforcementSecretKeys := make(map[string]bool)
+
+	// Errors are collected per APIKey so that one APIKey that can't be
+	// processed doesn't stop the others, nor the cleanup below that revokes
+	// access for deleted and no longer approved APIKeys.
+	var errs []error
 
 	// Process each active and approved APIKey
 	for idx := range approvedAPIKeyList {
 		apiKey := &approvedAPIKeyList[idx]
-		validEnforcementSecretKeys[enforcementSecretName(apiKey)] = true
+		name := enforcementSecretName(apiKey)
+		validEnforcementSecretKeys[name] = true
 
-		enforcementSecret, err := r.desiredEnforcementSecret(ctx, apiKey, kuadrantNamespace)
-		if err != nil {
-			logger.Error(err, "failed to generate desired enforcement secret", "apiKey", client.ObjectKeyFromObject(apiKey))
-			return ctrl.Result{}, err
+		if existingEnforcementSecrets[name] {
+			continue
 		}
-		if enforcementSecret == nil {
-			// This should never happen - desiredEnforcementSecret always returns either (secret, nil) or (nil, error)
-			err := fmt.Errorf("desiredEnforcementSecret returned nil secret without error for APIKey %s/%s", apiKey.Namespace, apiKey.Name)
-			logger.Error(err, "unexpected nil enforcement secret")
-			return ctrl.Result{}, err
-		}
-		_, err = r.ReconcileResource(ctx, &corev1.Secret{}, enforcementSecret, reconcilers.CreateOnlyMutator)
-		if err != nil {
+
+		if err := r.createEnforcementSecret(ctx, apiKey, kuadrantNamespace); err != nil {
 			logger.Error(err, "Failed to reconcile enforcement secret", "apiKey", client.ObjectKeyFromObject(apiKey))
-			return ctrl.Result{}, err
+			errs = append(errs, err)
 		}
 	}
 
@@ -140,7 +157,7 @@ func (r *APIKeySecretReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 			if err := r.Delete(ctx, enforcementSecret); err != nil {
 				if !apierrors.IsNotFound(err) {
 					logger.Error(err, "Failed to delete orphaned enforcement secret", "secret", client.ObjectKeyFromObject(enforcementSecret))
-					return ctrl.Result{}, err
+					errs = append(errs, err)
 				}
 			} else {
 				logger.Info("Deleted orphaned enforcement secret", "secret", client.ObjectKeyFromObject(enforcementSecret))
@@ -148,7 +165,24 @@ func (r *APIKeySecretReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 		}
 	}
 
+	if len(errs) > 0 {
+		return ctrl.Result{}, errors.Join(errs...)
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// createEnforcementSecret creates the enforcement secret of an approved APIKey.
+func (r *APIKeySecretReconciler) createEnforcementSecret(ctx context.Context, apiKey *devportalv1alpha1.APIKey, kuadrantNamespace string) error {
+	enforcementSecret, err := r.desiredEnforcementSecret(ctx, apiKey, kuadrantNamespace)
+	if err != nil {
+		return fmt.Errorf("failed to generate desired enforcement secret: %w", err)
+	}
+	if enforcementSecret == nil {
+		// This should never happen - desiredEnforcementSecret always returns either (secret, nil) or (nil, error)
+		return fmt.Errorf("desiredEnforcementSecret returned nil secret without error for APIKey %s/%s", apiKey.Namespace, apiKey.Name)
+	}
+	return r.ensureEnforcementSecret(ctx, enforcementSecret)
 }
 
 func (r *APIKeySecretReconciler) desiredEnforcementSecret(ctx context.Context, apiKey *devportalv1alpha1.APIKey, kuadrantNamespace string) (*corev1.Secret, error) {
@@ -163,7 +197,7 @@ func (r *APIKeySecretReconciler) desiredEnforcementSecret(ctx context.Context, a
 		Name:      apiKey.Spec.SecretRef.Name,
 	}
 
-	if err := r.Get(ctx, consumerSecretKey, consumerSecret); err != nil {
+	if err := r.APIReader.Get(ctx, consumerSecretKey, consumerSecret); err != nil {
 		if apierrors.IsNotFound(err) {
 			// This should never happen for approved APIKeys - the status controller validates the secret exists
 			// and sets Failed condition if missing. If we reach here, it indicates a race condition or
@@ -234,6 +268,33 @@ func (r *APIKeySecretReconciler) desiredEnforcementSecret(ctx context.Context, a
 	}, nil
 }
 
+// ensureEnforcementSecret creates the desired enforcement Secret if it does not
+// exist yet. Existing enforcement Secrets are left unchanged.
+//
+// The cache only holds Secrets that carry enforcementSecretLabel. Creating a
+// Secret that the cache doesn't see yet fails with AlreadyExists: that is
+// fine when the existing Secret carries the label (the cache hasn't caught up
+// yet), but a Secret with the same name and without the label wasn't created
+// by this controller, so it is left alone and reported as an error.
+func (r *APIKeySecretReconciler) ensureEnforcementSecret(ctx context.Context, desired *corev1.Secret) error {
+	_, err := r.ReconcileResource(ctx, &corev1.Secret{}, desired, reconcilers.CreateOnlyMutator)
+	if err == nil || !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+
+	existing := &corev1.Secret{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
+		return fmt.Errorf("failed to read existing enforcement secret %s: %w", client.ObjectKeyFromObject(desired), err)
+	}
+
+	if existing.Labels[enforcementSecretLabel] == "true" {
+		return nil
+	}
+
+	return fmt.Errorf("secret %s already exists without the %s label and is not managed by this controller",
+		client.ObjectKeyFromObject(existing), enforcementSecretLabel)
+}
+
 // enforcementSecretName generates a unique name for the enforcement secret
 // Pattern: devportal-{apikey-namespace}-{apikey-name}
 // This prevents naming collisions when multiple APIKeys have the same name in different namespaces
@@ -255,6 +316,9 @@ func enforcementSecretName(apiKey *devportalv1alpha1.APIKey) string {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *APIKeySecretReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		return errNilAPIReader
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&devportalv1alpha1.APIKey{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Named("apikey-secret").
