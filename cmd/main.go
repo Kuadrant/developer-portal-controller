@@ -213,6 +213,7 @@ func main() {
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  controller.CacheOptions(),
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -285,8 +286,9 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.APIKeyStatusReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		APIReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "APIKeyStatus")
 		os.Exit(1)
@@ -316,7 +318,9 @@ func main() {
 		BaseReconciler: reconcilers.BaseReconciler{
 			Client: mgr.GetClient(),
 			Scheme: mgr.GetScheme(),
-		}}).SetupWithManager(mgr); err != nil {
+		},
+		APIReader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "APIKeySecret")
 		os.Exit(1)
 	}

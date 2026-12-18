@@ -31,9 +31,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	authorinov1beta3 "github.com/kuadrant/authorino/api/v1beta3"
@@ -47,6 +49,23 @@ import (
 type APIKeyStatusReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// APIReader reads consumer Secrets directly from the API server, because
+	// the manager cache only holds enforcement Secrets (see CacheOptions).
+	// Defaults to Client when nil.
+	APIReader client.Reader
+
+	// SecretMetadataCache observes changes to consumer Secrets. When nil,
+	// SetupWithManager creates one with NewSecretMetadataCache and adds it to
+	// the manager.
+	SecretMetadataCache cache.Cache
+}
+
+func (r *APIKeyStatusReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // +kubebuilder:rbac:groups=devportal.kuadrant.io,resources=apikeys,verbs=get;list;watch
@@ -313,7 +332,7 @@ func (r *APIKeyStatusReconciler) calculateFailedCondition(ctx context.Context, a
 		Name:      apiKey.Spec.SecretRef.Name,
 	}
 
-	err = r.Get(ctx, secretKey, secret)
+	err = r.apiReader().Get(ctx, secretKey, secret)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return &metav1.Condition{
@@ -587,13 +606,27 @@ func (r *APIKeyStatusReconciler) calculatePlanLimits(ctx context.Context, apiKey
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *APIKeyStatusReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.SecretMetadataCache == nil {
+		secretCache, err := NewSecretMetadataCache(mgr.GetConfig(), mgr.GetScheme(), mgr.GetRESTMapper())
+		if err != nil {
+			return fmt.Errorf("creating secret metadata cache: %w", err)
+		}
+		if err := mgr.Add(secretCache); err != nil {
+			return fmt.Errorf("adding secret metadata cache to manager: %w", err)
+		}
+		r.SecretMetadataCache = secretCache
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Watches(&devportalv1alpha1.APIKey{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&devportalv1alpha1.APIProduct{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&devportalv1alpha1.APIKeyRequest{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&devportalv1alpha1.APIKeyApproval{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
 		Watches(&gwapiv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.enqueueClass)).
+		WatchesRawSource(source.Kind(r.SecretMetadataCache, secretMetadata(),
+			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *metav1.PartialObjectMetadata) []ctrl.Request {
+				return r.enqueueClass(ctx, obj)
+			}))).
 		Named("apikey-status").
 		Complete(r)
 }

@@ -55,11 +55,23 @@ const (
 // APIKeySecretReconciler reconciles enforcement secrets for APIKey approvals/denials
 type APIKeySecretReconciler struct {
 	reconcilers.BaseReconciler
+
+	// APIReader reads Secrets directly from the API server, because the
+	// manager cache only holds enforcement Secrets that carry
+	// enforcementSecretLabel (see CacheOptions). Defaults to Client when nil.
+	APIReader client.Reader
+}
+
+func (r *APIKeySecretReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // +kubebuilder:rbac:groups=devportal.kuadrant.io,resources=apikeys,verbs=get;list;watch
 // +kubebuilder:rbac:groups=devportal.kuadrant.io,resources=apiproducts,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=kuadrant.io,resources=kuadrants,verbs=get;list;watch
 
 // Reconcile handles enforcement secret creation/deletion for all APIKeys
@@ -125,8 +137,7 @@ func (r *APIKeySecretReconciler) Reconcile(ctx context.Context, _ ctrl.Request) 
 			logger.Error(err, "unexpected nil enforcement secret")
 			return ctrl.Result{}, err
 		}
-		_, err = r.ReconcileResource(ctx, &corev1.Secret{}, enforcementSecret, reconcilers.CreateOnlyMutator)
-		if err != nil {
+		if err := r.ensureEnforcementSecret(ctx, enforcementSecret); err != nil {
 			logger.Error(err, "Failed to reconcile enforcement secret", "apiKey", client.ObjectKeyFromObject(apiKey))
 			return ctrl.Result{}, err
 		}
@@ -163,7 +174,7 @@ func (r *APIKeySecretReconciler) desiredEnforcementSecret(ctx context.Context, a
 		Name:      apiKey.Spec.SecretRef.Name,
 	}
 
-	if err := r.Get(ctx, consumerSecretKey, consumerSecret); err != nil {
+	if err := r.apiReader().Get(ctx, consumerSecretKey, consumerSecret); err != nil {
 		if apierrors.IsNotFound(err) {
 			// This should never happen for approved APIKeys - the status controller validates the secret exists
 			// and sets Failed condition if missing. If we reach here, it indicates a race condition or
@@ -232,6 +243,47 @@ func (r *APIKeySecretReconciler) desiredEnforcementSecret(ctx context.Context, a
 			apiKeySecretKey: apiKeyValue,
 		},
 	}, nil
+}
+
+// ensureEnforcementSecret creates the desired enforcement Secret if it does not
+// exist yet. Existing enforcement Secrets are left unchanged.
+//
+// Enforcement Secrets created by earlier versions of the controller don't carry
+// enforcementSecretLabel. The cache only holds Secrets with that label, so it
+// can't see them, and creating the Secret fails with AlreadyExists. Such a
+// Secret is adopted by adding the label, after which the cache tracks it and
+// orphan cleanup covers it again. A Secret with the same name that wasn't
+// created for this APIKey is left alone and reported as an error.
+func (r *APIKeySecretReconciler) ensureEnforcementSecret(ctx context.Context, desired *corev1.Secret) error {
+	_, err := r.ReconcileResource(ctx, &corev1.Secret{}, desired, reconcilers.CreateOnlyMutator)
+	if err == nil || !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+
+	existing := &corev1.Secret{}
+	if err := r.apiReader().Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
+		return fmt.Errorf("failed to read existing enforcement secret %s: %w", client.ObjectKeyFromObject(desired), err)
+	}
+
+	if existing.Labels[enforcementSecretLabel] == "true" {
+		// Already labelled: the cache hasn't caught up with it yet.
+		return nil
+	}
+
+	for _, label := range []string{enforcementSecretLabelAPIKey, enforcementSecretLabelAPIKeyNamespace} {
+		if existing.Labels[label] != desired.Labels[label] {
+			return fmt.Errorf("secret %s already exists and was not created for APIKey %s/%s",
+				client.ObjectKeyFromObject(existing), desired.Labels[enforcementSecretLabelAPIKeyNamespace], desired.Labels[enforcementSecretLabelAPIKey])
+		}
+	}
+
+	patch := client.MergeFrom(existing.DeepCopy())
+	existing.Labels[enforcementSecretLabel] = "true"
+	if err := r.Patch(ctx, existing, patch); err != nil {
+		return fmt.Errorf("failed to label existing enforcement secret %s: %w", client.ObjectKeyFromObject(existing), err)
+	}
+	logf.FromContext(ctx).Info("Labelled enforcement secret created by an earlier version", "secret", client.ObjectKeyFromObject(existing))
+	return nil
 }
 
 // enforcementSecretName generates a unique name for the enforcement secret
